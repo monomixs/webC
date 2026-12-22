@@ -24,21 +24,21 @@ struct RootView: View {
     @State private var current: Browser?
     @State private var cache: [String: Browser] = [:]   // keeps each site where you left it
     @State private var input = ""
+    @State private var barScheme: ColorScheme?
 
     private var sites: [String] { saved.split(separator: "\n").map(String.init) }
 
     var body: some View {
         ZStack {
             if let current {
-                WebContainer(webView: current.webView)
+                BrowserScreen(browser: current, scheme: $barScheme)
                     .id(ObjectIdentifier(current))
-                    .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
-                    .background(Color(.systemBackground).ignoresSafeArea())
                     .transition(.opacity)
             } else {
                 home
             }
         }
+        .preferredColorScheme(current == nil ? nil : barScheme)   // clock color
         .onReceive(NotificationCenter.default.publisher(for: .shake)) { _ in
             guard current != nil else { return }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -104,6 +104,22 @@ struct RootView: View {
     }
 }
 
+struct BrowserScreen: View {
+    @ObservedObject var browser: Browser
+    @Binding var scheme: ColorScheme?
+
+    var body: some View {
+        WebContainer(webView: browser.webView)
+            .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
+            .background(Color(browser.bar).ignoresSafeArea())
+            .onReceive(browser.$bar) { color in
+                var white: CGFloat = 0
+                color.resolvedColor(with: .current).getWhite(&white, alpha: nil)
+                scheme = white < 0.5 ? .dark : .light
+            }
+    }
+}
+
 struct WebContainer: UIViewRepresentable {
     let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView { webView }
@@ -114,6 +130,8 @@ struct WebContainer: UIViewRepresentable {
 final class BarlessWebView: WKWebView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        // the site keeps seeing the phone's real light/dark setting
+        if let window { overrideUserInterfaceStyle = window.screen.traitCollection.userInterfaceStyle }
         guard let content = scrollView.subviews.first(where: {
             String(describing: type(of: $0)).hasPrefix("WKContent")
         }) else { return }
@@ -131,34 +149,58 @@ final class BarlessWebView: WKWebView {
 
 // MARK: - Chrome-like defaults. :where() lets each site's own CSS win.
 let injected = """
+(() => {
 const s = document.createElement('style');
 s.textContent = `
+:where(html){--wc-btn:#efefef;--wc-field:#fff;--wc-text:#000;--wc-line:#767676}
+:where(html[data-wc-dark]){--wc-btn:#6b6b6b;--wc-field:#3b3b3b;--wc-text:#fff;--wc-line:#858585;color-scheme:dark}
 :where(html){-webkit-tap-highlight-color:rgba(0,0,0,.1);-webkit-text-size-adjust:100%}
 :where(a,button,img){-webkit-touch-callout:none}
 :where(button,input[type=button],input[type=submit],input[type=reset]){
- -webkit-appearance:none;background:#efefef;color:#000;border:1px solid #767676;border-radius:4px;padding:2px 6px}
+ -webkit-appearance:none;background:var(--wc-btn);color:var(--wc-text);border:1px solid var(--wc-line);border-radius:4px;padding:2px 6px}
 :where(input:not([type]),input[type=text],input[type=email],input[type=password],input[type=search],input[type=number],input[type=tel],input[type=url],textarea,select){
- -webkit-appearance:none;background:#fff;color:#000;border:1px solid #767676;border-radius:4px;padding:2px 4px}
-:where(select){padding-right:20px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 6px center}
+ -webkit-appearance:none;background:var(--wc-field);color:var(--wc-text);border:1px solid var(--wc-line);border-radius:4px;padding:2px 4px}
+:where(select){padding-right:20px;background:var(--wc-field) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='white' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 6px center}
 :where(input[type=checkbox],input[type=radio]){
- -webkit-appearance:none;width:13px;height:13px;border:1px solid #767676;border-radius:2px;background:#fff;vertical-align:middle}
+ -webkit-appearance:none;width:13px;height:13px;border:1px solid var(--wc-line);border-radius:2px;background:var(--wc-field);vertical-align:middle}
 :where(input[type=radio]){border-radius:50%}
-:where(input[type=checkbox]:checked){background:#0075ff;border-color:#0075ff;box-shadow:inset 0 0 0 2px #fff}
+:where(input[type=checkbox]:checked){background:#0075ff;border-color:#0075ff;box-shadow:inset 0 0 0 2px var(--wc-field)}
 :where(input[type=radio]:checked){border:4px solid #0075ff}
+:where(html:not([data-wc-dark]) select){background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E")}
 `;
 document.documentElement.prepend(s);
+const rgb = c => { const v = (c.match(/[\\d.]+/g) || []).map(Number); return v.length > 2 && v[3] !== 0 ? v : null; };
+const lum = v => .299 * v[0] + .587 * v[1] + .114 * v[2];
+const bgOf = e => { for (; e; e = e.parentElement) { const v = rgb(getComputedStyle(e).backgroundColor); if (v) return v; } return null; };
+let last = '';
+function theme() {
+  if (!document.body) return;
+  const bg = bgOf(document.body);
+  const fg = rgb(getComputedStyle(document.body).color);
+  const dark = bg ? lum(bg) < 128 : !!fg && lum(fg) > 128;
+  document.documentElement.toggleAttribute('data-wc-dark', dark);
+  if (window !== top) return;
+  const t = bgOf(document.elementFromPoint(innerWidth / 2, 1)) || bg || (dark ? [0,0,0] : [255,255,255]);
+  const msg = t.slice(0, 3).join(',');
+  if (msg !== last) { last = msg; webkit.messageHandlers.bar.postMessage(msg); }
+}
+addEventListener('DOMContentLoaded', theme);
+addEventListener('load', theme);
+setInterval(theme, 500);
 addEventListener('DOMContentLoaded', () => {
   let m = document.querySelector('meta[name=viewport]');
   if (!m) { m = document.createElement('meta'); m.name = 'viewport';
     m.content = 'width=device-width,initial-scale=1'; document.head.append(m); }
   m.content += ',maximum-scale=1,user-scalable=no';
 });
+})();
 """
 
 // MARK: - Browser: navigation, popups, dialogs, downloads
 @MainActor
-final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let webView: WKWebView
+    @Published var bar = UIColor.systemBackground
     private var files: [ObjectIdentifier: URL] = [:]
 
     init(url: URL) {
@@ -168,6 +210,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDel
             WKUserScript(source: injected, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         webView = BarlessWebView(frame: .zero, configuration: config)
         super.init()
+        webView.configuration.userContentController.add(self, name: "bar")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -175,6 +218,12 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDel
         webView.scrollView.contentInsetAdjustmentBehavior = .always
         webView.scrollView.keyboardDismissMode = .interactive
         webView.load(URLRequest(url: url))
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let v = (message.body as? String)?.split(separator: ",").compactMap { Double($0) } ?? []
+        guard v.count == 3 else { return }
+        bar = UIColor(red: v[0] / 255, green: v[1] / 255, blue: v[2] / 255, alpha: 1)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
