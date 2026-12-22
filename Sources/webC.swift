@@ -32,15 +32,13 @@ struct RootView: View {
             if let current {
                 WebContainer(webView: current.webView)
                     .id(ObjectIdentifier(current))
-                    .ignoresSafeArea(.container)
+                    .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
+                    .background(Color(.systemBackground).ignoresSafeArea())
                     .transition(.opacity)
             } else {
                 home
             }
         }
-        .statusBarHidden(current != nil)
-        .persistentSystemOverlays(current != nil ? .hidden : .automatic)
-        .defersSystemGestures(on: current != nil ? .vertical : [])
         .onReceive(NotificationCenter.default.publisher(for: .shake)) { _ in
             guard current != nil else { return }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
