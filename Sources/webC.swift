@@ -20,13 +20,9 @@ extension UIWindow {
 
 // MARK: - Screens
 struct RootView: View {
-    @AppStorage("sites") private var saved = ""
     @State private var current: Browser?
-    @State private var cache: [String: Browser] = [:]   // keeps each site where you left it
-    @State private var input = ""
+    @State private var cache: [UUID: Browser] = [:]   // keeps each site where you left it
     @State private var barScheme: ColorScheme?
-
-    private var sites: [String] { saved.split(separator: "\n").map(String.init) }
 
     var body: some View {
         ZStack {
@@ -48,59 +44,220 @@ struct RootView: View {
     }
 
     private var home: some View {
-        List {
-            ForEach(sites, id: \.self) { site in
-                Button { open(site) } label: {
-                    Label(URL(string: site)?.host() ?? site, systemImage: "globe")
+        HomeView(open: { site in
+            guard let url = URL(string: site.url) else { return }
+            let browser = cache[site.id] ?? Browser(url: url)
+            cache[site.id] = browser
+            withAnimation { current = browser }
+        }, forget: { id in
+            if let id { cache[id] = nil } else { cache.removeAll() }
+        })
+    }
+}
+
+// MARK: - Home
+struct Site: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var url: String
+    var pinned = false
+    var host: String { URL(string: url)?.host() ?? url }
+}
+
+func webAddress(_ input: String) -> String? {
+    var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !text.contains("://") { text = "https://" + text }
+    guard let url = URL(string: text), let host = url.host(),
+          host.contains(".") || host == "localhost" else { return nil }
+    return url.absoluteString
+}
+
+struct HomeView: View {
+    let open: (Site) -> Void
+    let forget: (UUID?) -> Void
+    @AppStorage("library") private var library = Data()
+    @AppStorage("sites") private var oldSites = ""   // list from the first version
+    @State private var input = ""
+    @State private var editing: Site?
+    @State private var confirmClear = false
+
+    private var sites: [Site] { (try? JSONDecoder().decode([Site].self, from: library)) ?? [] }
+    private func save(_ list: [Site]) { library = (try? JSONEncoder().encode(list)) ?? library }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                section("Pinned", pinned: true)
+                section("Sites", pinned: false)
+            }
+            .overlay {
+                if sites.isEmpty {
+                    ContentUnavailableView("No sites yet", systemImage: "globe",
+                        description: Text("Type an address below to add your first one."))
                 }
             }
-            .onDelete { offsets in
-                var list = sites
-                offsets.forEach { cache[list[$0]] = nil }
-                list.remove(atOffsets: offsets)
-                saved = list.joined(separator: "\n")
+            .navigationTitle("webC")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton().disabled(sites.isEmpty) }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu("More", systemImage: "ellipsis") {
+                        Button("Clear cookies and site data", systemImage: "trash", role: .destructive) {
+                            confirmClear = true
+                        }
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) { addBar }
+            .alert("Clear all cookies and site data?", isPresented: $confirmClear) {
+                Button("Clear", role: .destructive) {
+                    forget(nil)
+                    WKWebsiteDataStore.default().removeData(
+                        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("You will be signed out of your sites. Your list stays.") }
+            .sheet(item: $editing) { site in
+                EditSite(site: site) { changed in
+                    if changed.url != site.url { forget(site.id) }
+                    save(sites.map { $0.id == changed.id ? changed : $0 })
+                }
             }
         }
-        .scrollContentBackground(sites.isEmpty ? .hidden : .automatic)
-        .safeAreaInset(edge: sites.isEmpty ? .top : .bottom) {
-            HStack {
-                TextField("Enter a website", text: $input)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .onSubmit(add)
-                    .padding(.horizontal, 20)
-                    .frame(height: 52)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                Button(action: add) {
-                    Image(systemName: "arrow.right").frame(width: 28, height: 36)
+        .onAppear {
+            guard !oldSites.isEmpty else { return }
+            save(sites + oldSites.split(separator: "\n").map {
+                Site(name: URL(string: String($0))?.host() ?? String($0), url: String($0))
+            })
+            oldSites = ""
+        }
+    }
+
+    @ViewBuilder private func section(_ title: String, pinned: Bool) -> some View {
+        let group = sites.filter { $0.pinned == pinned }
+        if !group.isEmpty {
+            Section(title) {
+                ForEach(group) { row($0) }
+                    .onMove { from, to in
+                        var moved = group
+                        moved.move(fromOffsets: from, toOffset: to)
+                        let rest = sites.filter { $0.pinned != pinned }
+                        save(pinned ? moved + rest : rest + moved)
+                    }
+                    .onDelete { offsets in offsets.map { group[$0] }.forEach(delete) }
+            }
+        }
+    }
+
+    private func row(_ site: Site) -> some View {
+        Button { open(site) } label: {
+            HStack(spacing: 14) {
+                AsyncImage(url: URL(string: "https://\(site.host)/apple-touch-icon.png")) { image in
+                    image.resizable().scaledToFit()
+                } placeholder: {
+                    Text(site.name.prefix(1).uppercased())
+                        .font(.title2.bold()).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.accentColor.gradient)
                 }
+                .frame(width: 44, height: 44)
+                .clipShape(.rect(cornerRadius: 10))
+                VStack(alignment: .leading) {
+                    Text(site.name).font(.headline).foregroundStyle(.primary)
+                    Text(site.host).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button("Delete", systemImage: "trash", role: .destructive) { delete(site) }
+            Button("Edit", systemImage: "pencil") { editing = site }.tint(.orange)
+        }
+        .swipeActions(edge: .leading) { pinButton(site).tint(.blue) }
+        .contextMenu {
+            pinButton(site)
+            Button("Edit", systemImage: "pencil") { editing = site }
+            Button("Copy link", systemImage: "doc.on.doc") { UIPasteboard.general.string = site.url }
+            if let url = URL(string: site.url) { ShareLink(item: url) }
+            Button("Open fresh", systemImage: "arrow.clockwise") { forget(site.id); open(site) }
+            Button("Delete", systemImage: "trash", role: .destructive) { delete(site) }
+        }
+    }
+
+    private func pinButton(_ site: Site) -> some View {
+        Button(site.pinned ? "Unpin" : "Pin", systemImage: site.pinned ? "pin.slash" : "pin") {
+            var list = sites
+            if let i = list.firstIndex(of: site) { list[i].pinned.toggle() }
+            save(list)
+        }
+    }
+
+    private func delete(_ site: Site) {
+        forget(site.id)
+        save(sites.filter { $0.id != site.id })
+    }
+
+    private var addBar: some View {
+        HStack {
+            TextField("Enter a website", text: $input)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .onSubmit(add)
+                .padding(.horizontal, 20)
+                .frame(height: 52)
+                .glassEffect(.regular.interactive(), in: .capsule)
+            Button(action: add) { Image(systemName: "arrow.right").frame(width: 28, height: 36) }
                 .buttonStyle(.glassProminent)
                 .buttonBorderShape(.circle)
-                .disabled(input.isEmpty)
+                .disabled(webAddress(input) == nil)
                 .accessibilityLabel("Open website")
-            }
-            .padding()
-            .padding(.top, sites.isEmpty ? 240 : 0)
         }
+        .padding()
     }
 
     private func add() {
-        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.contains("://") { text = "https://" + text }
-        guard let url = URL(string: text), url.host() != nil else { return }
-        let site = url.absoluteString
-        if !sites.contains(site) { saved = (sites + [site]).joined(separator: "\n") }
+        guard let url = webAddress(input) else { return }
+        let site = sites.first { $0.url == url }
+            ?? Site(name: URL(string: url)?.host()?.replacingOccurrences(of: "www.", with: "") ?? url, url: url)
+        if !sites.contains(site) { save(sites + [site]) }
         input = ""
         open(site)
     }
+}
 
-    private func open(_ site: String) {
-        guard let url = URL(string: site) else { return }
-        let browser = cache[site] ?? Browser(url: url)
-        cache[site] = browser
-        withAnimation { current = browser }
+struct EditSite: View {
+    @State var site: Site
+    let done: (Site) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Name") { TextField("Name", text: $site.name) }
+                Section("Address") {
+                    TextField("Address", text: $site.url)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+            }
+            .navigationTitle("Edit site")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard let url = webAddress(site.url) else { return }
+                        site.url = url
+                        done(site)
+                        dismiss()
+                    }
+                    .disabled(site.name.isEmpty || webAddress(site.url) == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
 
