@@ -375,6 +375,12 @@ final class BarlessWebView: WKWebView {
 // MARK: - Chrome-like defaults. :where() lets each site's own CSS win.
 let injected = """
 (() => {
+// still ask WebKit for real persistence, but tell the site yes
+if (window.StorageManager) {
+  const ask = StorageManager.prototype.persist;
+  StorageManager.prototype.persist = async function () { try { await ask.call(this); } catch (e) {} return true; };
+  StorageManager.prototype.persisted = async () => true;
+}
 const s = document.createElement('style');
 s.textContent = `
 :where(html){--wc-btn:#efefef;--wc-field:#fff;--wc-text:#000;--wc-line:#767676}
