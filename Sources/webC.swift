@@ -52,7 +52,8 @@ struct RootView: View {
             cache[site.id] = browser
             withAnimation { current = browser }
         }, forget: { id in
-            if let id { cache[id] = nil } else { cache.removeAll() }
+            if let id { cache.removeValue(forKey: id)?.close() }
+            else { cache.values.forEach { $0.close() }; cache.removeAll() }
         })
     }
 }
@@ -82,6 +83,8 @@ struct HomeView: View {
     @State private var input = ""
     @State private var editing: Site?
     @State private var confirmClear = false
+    @State private var importing = false
+    @State private var note: String?
 
     private var sites: [Site] { (try? JSONDecoder().decode([Site].self, from: library)) ?? [] }
     private func save(_ list: [Site]) { library = (try? JSONEncoder().encode(list)) ?? library }
@@ -103,6 +106,8 @@ struct HomeView: View {
                 ToolbarItem(placement: .topBarLeading) { EditButton().disabled(sites.isEmpty) }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("More", systemImage: "ellipsis") {
+                        Button("Export backup", systemImage: "square.and.arrow.up", action: exportBackup)
+                        Button("Import backup", systemImage: "square.and.arrow.down") { importing = true }
                         Button("Clear cookies and site data", systemImage: "trash", role: .destructive) {
                             confirmClear = true
                         }
@@ -113,11 +118,16 @@ struct HomeView: View {
             .alert("Clear all cookies and site data?", isPresented: $confirmClear) {
                 Button("Clear", role: .destructive) {
                     forget(nil)
+                    Vault.clear()
                     WKWebsiteDataStore.default().removeData(
                         ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { Text("You will be signed out of your sites. Your list stays.") }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: importBackup)
+            .alert(note ?? "", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
+                Button("OK") {}
+            }
             .sheet(item: $editing) { site in
                 EditSite(site: site) { changed in
                     if changed.url != site.url { forget(site.id) }
@@ -132,6 +142,34 @@ struct HomeView: View {
             })
             oldSites = ""
         }
+    }
+
+    private func exportBackup() {
+        do {
+            let file = URL.documentsDirectory.appending(path: "webC-backup.json")
+            try JSONEncoder().encode(Backup(sites: library, vault: Vault.all())).write(to: file)
+            note = "Saved as webC-backup.json in Files, under webC. Keep it private."
+        } catch { note = "Export failed: \(error.localizedDescription)" }
+    }
+
+    private func importBackup(_ result: Result<URL, Error>) {
+        do {
+            let file = try result.get()
+            let access = file.startAccessingSecurityScopedResource()
+            defer { if access { file.stopAccessingSecurityScopedResource() } }
+            let backup = try JSONDecoder().decode(Backup.self, from: Data(contentsOf: file))
+            forget(nil)
+            // empty the live storage so each site restores from the backup on its next visit
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeLocalStorage, WKWebsiteDataTypeIndexedDBDatabases],
+                modifiedSince: .distantPast) {
+                do {
+                    try Vault.replace(with: backup.vault)
+                    library = backup.sites
+                    note = "Backup imported."
+                } catch { note = "Import failed: \(error.localizedDescription)" }
+            }
+        } catch { note = "Import failed: \(error.localizedDescription)" }
     }
 
     @ViewBuilder private func section(_ title: String, pinned: Bool) -> some View {
@@ -456,6 +494,187 @@ addEventListener('DOMContentLoaded', () => {
 })();
 """
 
+// MARK: - Storage backup (a second copy of localStorage and IndexedDB inside the app)
+let vaultJS = #"""
+const MARK = '__wc_ok', send = m => webkit.messageHandlers.vault.postMessage(m);
+let ls; try { ls = localStorage; ls.length; } catch (e) { return; }
+if (location.origin === 'null') return;
+const wiped = ls.getItem(MARK) === null;
+// localStorage is put back before the site's own scripts run
+if (wiped) for (const [k, v] of Object.entries(saved[location.origin] || {})) ls.setItem(k, v);
+const clear = Storage.prototype.clear;
+Storage.prototype.clear = function () { clear.call(this); if (this === ls) ls.setItem(MARK, '1'); };
+
+const wait = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+const b64 = blob => new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1] || ''); r.readAsDataURL(blob); });
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function enc(v) {
+  if (v === undefined) return { $: 'u' };
+  if (typeof v === 'bigint') return { $: 'n', v: String(v) };
+  if (typeof v === 'number' && !Number.isFinite(v)) return { $: 'f', v: String(v) };
+  if (v === null || typeof v !== 'object') return v;
+  const all = a => Promise.all(a.map(enc));
+  if (v instanceof Blob) return { $: 'blob', t: v.type, v: await b64(v) };
+  if (v instanceof ArrayBuffer) return { $: 'buf', v: await b64(new Blob([v])) };
+  if (ArrayBuffer.isView(v)) return { $: 'view', c: v.constructor.name, v: await b64(new Blob([v])) };
+  if (v instanceof Date) return { $: 'date', v: v.getTime() };
+  if (v instanceof Map) return { $: 'map', v: await all([...v]) };
+  if (v instanceof Set) return { $: 'set', v: await all([...v]) };
+  if (Array.isArray(v)) return all(v);
+  const p = Object.getPrototypeOf(v);
+  if (p !== Object.prototype && p !== null) throw new Error('cannot copy');
+  return { $: 'o', v: await all(Object.entries(v)) };
+}
+function dec(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(dec);
+  switch (v.$) {
+    case 'u': return undefined;
+    case 'n': return BigInt(v.v);
+    case 'f': return Number(v.v);
+    case 'blob': return new Blob([bytes(v.v)], { type: v.t });
+    case 'buf': return bytes(v.v).buffer;
+    case 'view': return new globalThis[v.c](bytes(v.v).buffer);
+    case 'date': return new Date(v.v);
+    case 'map': return new Map(dec(v.v));
+    case 'set': return new Set(dec(v.v));
+    default: return Object.fromEntries(dec(v.v));
+  }
+}
+let dirty = true, last = '', busy = false, ready = !wiped;
+for (const [proto, names] of [[self.IDBObjectStore, ['put', 'add', 'delete', 'clear']], [self.IDBCursor, ['update', 'delete']]])
+  for (const n of proto ? names : []) {
+    const real = proto.prototype[n];
+    proto.prototype[n] = function (...a) { dirty = true; return real.apply(this, a); };
+  }
+let dbCache = [];
+async function readAll() {
+  const out = [];
+  for (const { name } of await indexedDB.databases()) {
+    const db = await wait(indexedDB.open(name)), stores = [];
+    for (const s of db.objectStoreNames) {
+      const st = db.transaction(s).objectStore(s);
+      const info = { name: s, keyPath: st.keyPath, autoIncrement: st.autoIncrement,
+        indexes: [...st.indexNames].map(i => { const x = st.index(i); return { name: i, keyPath: x.keyPath, unique: x.unique, multiEntry: x.multiEntry }; }) };
+      const [keys, values] = await Promise.all([wait(st.getAllKeys()), wait(st.getAll())]);
+      info.records = [];
+      for (let i = 0; i < keys.length; i++) try { info.records.push([await enc(keys[i]), await enc(values[i])]); } catch (e) {}
+      stores.push(info);
+    }
+    out.push({ name, version: db.version, stores });
+    db.close();
+  }
+  return out;
+}
+async function backup() {
+  if (busy || !ready) return;
+  busy = true;
+  try {
+    const data = {};
+    for (let i = 0; i < ls.length; i++) { const k = ls.key(i); if (k !== MARK) data[k] = ls.getItem(k); }
+    if (dirty && self.indexedDB && indexedDB.databases) { dirty = false; dbCache = await readAll(); }
+    const text = JSON.stringify({ ls: data, db: dbCache });
+    if (text !== last && (last || dbCache.length || Object.keys(data).length)) { await send({ save: text }); last = text; }
+  } catch (e) { dirty = true; }
+  busy = false;
+}
+async function restore() {
+  const text = await send({ load: true });
+  let added = false;
+  for (const d of text ? JSON.parse(text).db : []) {
+    const open = indexedDB.open(d.name);
+    open.onupgradeneeded = () => {
+      for (const s of d.stores) {
+        const st = open.result.createObjectStore(s.name, { keyPath: s.keyPath, autoIncrement: s.autoIncrement });
+        for (const i of s.indexes) st.createIndex(i.name, i.keyPath, { unique: i.unique, multiEntry: i.multiEntry });
+      }
+    };
+    let db = await wait(open);
+    // keep the site's version number so it does not try to upgrade again
+    if (db.version < d.version) {
+      db.close();
+      const up = indexedDB.open(d.name, d.version);
+      db = await wait(up);
+    }
+    for (const s of d.stores) {
+      if (!db.objectStoreNames.contains(s.name) || !s.records.length) continue;
+      const tx = db.transaction(s.name, 'readwrite'), st = tx.objectStore(s.name);
+      for (const [k, v] of s.records) st.keyPath === null ? st.put(dec(v), dec(k)) : st.put(dec(v));
+      await new Promise((ok, no) => { tx.oncomplete = ok; tx.onerror = tx.onabort = no; });
+      added = true;
+    }
+    db.close();
+  }
+  ls.setItem(MARK, '1');
+  ready = true;
+  if (added) location.reload();   // let the site read the restored data
+}
+if (wiped) restore().catch(() => {});
+setInterval(backup, 5000);
+addEventListener('visibilitychange', backup);
+"""#
+
+struct Backup: Codable {
+    var sites: Data
+    var vault: [String: String]
+}
+
+final class Vault: NSObject, WKScriptMessageHandlerWithReply {
+    static var folder: URL {
+        let url = URL.applicationSupportDirectory.appending(path: "vault")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func all() -> [String: String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path())) ?? []
+        return Dictionary(uniqueKeysWithValues: names.compactMap { name in
+            (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)).map { (name, $0) }
+        })
+    }
+
+    static func clear() { try? FileManager.default.removeItem(at: folder) }
+
+    static func replace(with files: [String: String]) throws {
+        clear()
+        for (name, text) in files where name.hasSuffix(".json") && !name.contains("/") {
+            try text.write(to: folder.appending(path: name), atomically: true, encoding: .utf8)
+        }
+    }
+
+    private static func fileName(_ origin: String) -> String {
+        Data(origin.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_") + ".json"
+    }
+
+    static var script: String {
+        var saved: [String: Any] = [:]
+        for (name, text) in all() {
+            let encoded = name.dropLast(5).replacingOccurrences(of: "_", with: "/")
+            guard let data = Data(base64Encoded: encoded), let origin = String(data: data, encoding: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+            else { continue }
+            saved[origin] = json["ls"]
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: saved)) ?? Data("{}".utf8)
+        return "(() => {\nconst saved = \(String(decoding: data, as: UTF8.self));\n\(vaultJS)\n})();"
+    }
+
+    func userContentController(_ controller: WKUserContentController,
+                               didReceive message: WKScriptMessage) async -> (Any?, String?) {
+        // the file is chosen by the frame's real origin, never by what the page says
+        let o = message.frameInfo.securityOrigin
+        let origin = "\(o.`protocol`)://\(o.host)" + (o.port == 0 ? "" : ":\(o.port)")
+        let file = Vault.folder.appending(path: Vault.fileName(origin))
+        let body = message.body as? [String: Any]
+        if let text = body?["save"] as? String {
+            do { try text.write(to: file, atomically: true, encoding: .utf8) }
+            catch { return (nil, error.localizedDescription) }
+            return (nil, nil)
+        }
+        return (try? String(contentsOf: file, encoding: .utf8), nil)
+    }
+}
+
 // MARK: - Browser: navigation, popups, dialogs, downloads
 @MainActor
 final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -469,6 +688,9 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         config.allowsInlineMediaPlayback = true
         config.userContentController.addUserScript(
             WKUserScript(source: injected, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Vault.script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController.addScriptMessageHandler(Vault(), contentWorld: .page, name: "vault")
         webView = BarlessWebView(frame: .zero, configuration: config)
         super.init()
         webView.configuration.userContentController.add(self, name: "bar")
@@ -480,6 +702,11 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         webView.scrollView.contentInsetAdjustmentBehavior = .always
         webView.scrollView.keyboardDismissMode = .interactive
         webView.load(URLRequest(url: url))
+    }
+
+    func close() {   // stops an old page from writing backups
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
