@@ -1,6 +1,8 @@
 // webC: a full-screen web app shell. Requires iOS 26 or later.
 import SwiftUI
 import WebKit
+import Photos
+import UniformTypeIdentifiers
 
 @main
 struct WebCApp: App {
@@ -269,11 +271,77 @@ struct BrowserScreen: View {
         WebContainer(webView: browser.webView)
             .ignoresSafeArea(.container, edges: [.bottom, .horizontal])
             .background(Color(browser.bar).ignoresSafeArea())
+            .overlay {
+                if let image = browser.picked { ImageMenu(browser: browser, image: image) }
+            }
+            .animation(.spring(duration: 0.3), value: browser.picked?.name)
+            .onDisappear { browser.picked = nil }
             .onReceive(browser.$bar) { color in
                 var white: CGFloat = 0
                 color.resolvedColor(with: .current).getWhite(&white, alpha: nil)
                 scheme = white < 0.5 ? .dark : .light
             }
+    }
+}
+
+// MARK: - Image menu
+struct PickedImage {
+    let data: Data
+    let name: String
+}
+
+nonisolated func addToLibrary(_ data: Data) async throws {
+    try await PHPhotoLibrary.shared().performChanges {
+        PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+    }
+}
+
+struct ImageMenu: View {
+    let browser: Browser
+    let image: PickedImage
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.4).ignoresSafeArea()
+                .onTapGesture { browser.picked = nil }
+            VStack(spacing: 16) {
+                if let preview = UIImage(data: image.data) {
+                    Image(uiImage: preview).resizable().scaledToFit()
+                        .clipShape(.rect(cornerRadius: 20))
+                        .frame(maxHeight: 340)
+                }
+                VStack(spacing: 0) {
+                    if UIImage(data: image.data) != nil {
+                        item("Save to Photos", "photo.badge.plus") { browser.saveToPhotos(image) }
+                        Divider()
+                    }
+                    item("Download to Files", "arrow.down.circle") { browser.saveToFiles(image) }
+                    Divider()
+                    item("Share", "square.and.arrow.up") { browser.share(image) }
+                    if let preview = UIImage(data: image.data) {
+                        Divider()
+                        item("Copy", "doc.on.doc") { UIPasteboard.general.image = preview }
+                    }
+                }
+                .frame(width: 260)
+                .glassEffect(.regular, in: .rect(cornerRadius: 28))
+            }
+            .padding(24)
+        }
+        .transition(.opacity)
+    }
+
+    private func item(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            browser.picked = nil
+            action()
+        } label: {
+            HStack { Text(title); Spacer(); Image(systemName: icon) }
+                .padding(.horizontal, 22)
+                .frame(height: 50)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -342,6 +410,35 @@ function theme() {
   if (msg !== last) { last = msg; webkit.messageHandlers.bar.postMessage(msg); }
 }
 addEventListener('DOMContentLoaded', theme);
+// press and hold on an image
+const hold = document.createElement('style');
+hold.textContent = 'img,canvas{-webkit-touch-callout:none!important;-webkit-user-select:none!important}';
+document.documentElement.append(hold);
+let timer, x, y, held = false;
+const stop = () => clearTimeout(timer);
+async function send(el) {
+  try {
+    let src = el.tagName === 'CANVAS' ? el.toDataURL() : el.currentSrc || el.src;
+    if (src.startsWith('blob:')) {
+      const blob = await (await fetch(src)).blob();
+      src = await new Promise(done => { const r = new FileReader(); r.onload = () => done(r.result); r.readAsDataURL(blob); });
+    }
+    webkit.messageHandlers.image.postMessage(src);
+  } catch (e) {}
+}
+addEventListener('touchstart', e => {
+  stop(); held = false;
+  if (e.touches.length !== 1) return;
+  x = e.touches[0].clientX; y = e.touches[0].clientY;
+  const el = [e.composedPath()[0], ...document.elementsFromPoint(x, y)]
+    .find(n => n && (n.tagName === 'IMG' || n.tagName === 'CANVAS'));
+  if (el) timer = setTimeout(() => { held = true; send(el); }, 450);
+}, { capture: true, passive: true });
+addEventListener('touchmove', e => {
+  if (Math.hypot(e.touches[0].clientX - x, e.touches[0].clientY - y) > 10) stop();
+}, { capture: true, passive: true });
+addEventListener('touchend', e => { stop(); if (held && e.cancelable) e.preventDefault(); }, { capture: true, passive: false });
+addEventListener('touchcancel', stop, true);
 addEventListener('load', theme);
 setInterval(theme, 500);
 addEventListener('DOMContentLoaded', () => {
@@ -358,6 +455,7 @@ addEventListener('DOMContentLoaded', () => {
 final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     let webView: WKWebView
     @Published var bar = UIColor.systemBackground
+    @Published var picked: PickedImage?
     private var files: [ObjectIdentifier: URL] = [:]
 
     init(url: URL) {
@@ -368,6 +466,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
         webView = BarlessWebView(frame: .zero, configuration: config)
         super.init()
         webView.configuration.userContentController.add(self, name: "bar")
+        webView.configuration.userContentController.add(self, name: "image")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -378,9 +477,63 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "image" {
+            if let source = message.body as? String, let url = URL(string: source) {
+                Task { await pick(url) }
+            }
+            return
+        }
         let v = (message.body as? String)?.split(separator: ",").compactMap { Double($0) } ?? []
         guard v.count == 3 else { return }
         bar = UIColor(red: v[0] / 255, green: v[1] / 255, blue: v[2] / 255, alpha: 1)
+    }
+
+    private func pick(_ url: URL) async {
+        var request = URLRequest(url: url)
+        if let host = url.host() {
+            let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                .filter { cookie in
+                    let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
+                    return host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix(cookie.domain))
+                }
+                .filter { !$0.isSecure || url.scheme == "https" }
+            request.allHTTPHeaderFields = HTTPCookie.requestHeaderFields(with: cookies)
+            request.setValue(webView.url?.absoluteString, forHTTPHeaderField: "Referer")
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 { throw URLError(.badServerResponse) }
+            let ext = UTType(mimeType: response.mimeType ?? "")?.preferredFilenameExtension ?? "png"
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            webView.endEditing(true)
+            picked = PickedImage(data: data, name: "image-\(Int(Date().timeIntervalSince1970)).\(ext)")
+        } catch {
+            showError("Can’t get image", error.localizedDescription)
+        }
+    }
+
+    private func write(_ image: PickedImage, to folder: URL) -> URL? {
+        let file = folder.appending(path: image.name)
+        do { try image.data.write(to: file); return file }
+        catch { showError("Couldn’t save", error.localizedDescription); return nil }
+    }
+
+    func saveToFiles(_ image: PickedImage) {
+        if write(image, to: .documentsDirectory) != nil { showError("Saved", "Find it in Files, under webC.") }
+    }
+
+    func saveToPhotos(_ image: PickedImage) {
+        Task {
+            do { try await addToLibrary(image.data); showError("Saved", "Added to Photos.") }
+            catch { showError("Couldn’t save", "Allow webC to add photos in Settings.") }
+        }
+    }
+
+    func share(_ image: PickedImage) {
+        guard let file = write(image, to: .temporaryDirectory) else { return }
+        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = webView
+        top?.present(sheet, animated: true)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
