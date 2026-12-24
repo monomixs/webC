@@ -6,7 +6,16 @@ import UniformTypeIdentifiers
 
 @main
 struct WebCApp: App {
-    init() { UIApplication.shared.applicationSupportsShakeToEdit = false }
+    init() {
+        UIApplication.shared.applicationSupportsShakeToEdit = false
+        let files = FileManager.default
+        for folder in [Vault.folder, URL.temporaryDirectory] {
+            for file in (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? [] {
+                let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if folder == URL.temporaryDirectory || size > 100_000_000 { try? files.removeItem(at: file) }
+            }
+        }
+    }
     var body: some Scene { WindowGroup { RootView() } }
 }
 
@@ -84,6 +93,8 @@ struct HomeView: View {
     @State private var editing: Site?
     @State private var confirmClear = false
     @State private var importing = false
+    @State private var moving = false
+    @State private var exportFile: URL?
     @State private var note: String?
 
     private var sites: [Site] { (try? JSONDecoder().decode([Site].self, from: library)) ?? [] }
@@ -108,6 +119,11 @@ struct HomeView: View {
                     Menu("More", systemImage: "ellipsis") {
                         Button("Export backup", systemImage: "square.and.arrow.up", action: exportBackup)
                         Button("Import backup", systemImage: "square.and.arrow.down") { importing = true }
+                        Button("Clear cache", systemImage: "internaldrive") {
+                            WKWebsiteDataStore.default().removeData(
+                                ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache],
+                                modifiedSince: .distantPast) { note = "Cache cleared. You stay signed in." }
+                        }
                         Button("Clear cookies and site data", systemImage: "trash", role: .destructive) {
                             confirmClear = true
                         }
@@ -124,6 +140,7 @@ struct HomeView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { Text("You will be signed out of your sites. Your list stays.") }
+            .fileMover(isPresented: $moving, file: exportFile) { _ in }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: importBackup)
             .alert(note ?? "", isPresented: Binding(get: { note != nil }, set: { if !$0 { note = nil } })) {
                 Button("OK") {}
@@ -146,9 +163,10 @@ struct HomeView: View {
 
     private func exportBackup() {
         do {
-            let file = URL.documentsDirectory.appending(path: "webC-backup.json")
+            let file = URL.temporaryDirectory.appending(path: "webC-backup.json")
             try JSONEncoder().encode(Backup(sites: library, vault: Vault.all())).write(to: file)
-            note = "Saved as webC-backup.json in Files, under webC. Keep it private."
+            exportFile = file
+            moving = true
         } catch { note = "Export failed: \(error.localizedDescription)" }
     }
 
@@ -509,6 +527,7 @@ const wait = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.
 const b64 = blob => new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1] || ''); r.readAsDataURL(blob); });
 const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 async function enc(v) {
+  if (v && (v.size > 1e6 || v.byteLength > 1e6)) throw new Error('too big');
   if (v === undefined) return { $: 'u' };
   if (typeof v === 'bigint') return { $: 'n', v: String(v) };
   if (typeof v === 'number' && !Number.isFinite(v)) return { $: 'f', v: String(v) };
@@ -550,6 +569,7 @@ for (const [proto, names] of [[self.IDBObjectStore, ['put', 'add', 'delete', 'cl
 let dbCache = [];
 async function readAll() {
   const out = [];
+  let budget = 5e7;   // about 50 MB of database per site
   for (const { name } of await indexedDB.databases()) {
     const db = await wait(indexedDB.open(name)), stores = [];
     for (const s of db.objectStoreNames) {
@@ -558,7 +578,10 @@ async function readAll() {
         indexes: [...st.indexNames].map(i => { const x = st.index(i); return { name: i, keyPath: x.keyPath, unique: x.unique, multiEntry: x.multiEntry }; }) };
       const [keys, values] = await Promise.all([wait(st.getAllKeys()), wait(st.getAll())]);
       info.records = [];
-      for (let i = 0; i < keys.length; i++) try { info.records.push([await enc(keys[i]), await enc(values[i])]); } catch (e) {}
+      for (let i = 0; i < keys.length; i++) try {
+        const record = [await enc(keys[i]), await enc(values[i])], size = JSON.stringify(record).length;
+        if (size <= 1e6 && size <= budget) { info.records.push(record); budget -= size; }
+      } catch (e) {}
       stores.push(info);
     }
     out.push({ name, version: db.version, stores });
