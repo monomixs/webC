@@ -572,7 +572,16 @@ async function backup() {
   try {
     const data = {};
     for (let i = 0; i < ls.length; i++) { const k = ls.key(i); if (k !== MARK) data[k] = ls.getItem(k); }
-    if (dirty && self.indexedDB && indexedDB.databases) { dirty = false; dbCache = await readAll(); }
+    if (dirty && self.indexedDB && indexedDB.databases) {
+      dirty = false;
+      try {
+        dbCache = await Promise.race([readAll(), new Promise((ok, no) => setTimeout(no, 10000))]);
+      } catch (e) {
+        dirty = true;
+        // keep the databases from the earlier backup
+        if (!last) dbCache = JSON.parse(await send({ load: true }) || '{"db":[]}').db;
+      }
+    }
     const text = JSON.stringify({ ls: data, db: dbCache });
     if (text !== last && (last || dbCache.length || Object.keys(data).length)) { await send({ save: text }); last = text; }
   } catch (e) { dirty = true; }
@@ -627,7 +636,7 @@ final class Vault: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     static func all() -> [String: String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path())) ?? []
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? []
         return Dictionary(uniqueKeysWithValues: names.compactMap { name in
             (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)).map { (name, $0) }
         })
@@ -796,7 +805,7 @@ final class Browser: NSObject, ObservableObject, WKScriptMessageHandler, WKNavig
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
         let docs = URL.documentsDirectory
         var file = docs.appending(path: suggestedFilename)
-        if FileManager.default.fileExists(atPath: file.path()) {
+        if FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) {
             file = docs.appending(path: "\(UUID().uuidString.prefix(6))-\(suggestedFilename)")
         }
         files[ObjectIdentifier(download)] = file
